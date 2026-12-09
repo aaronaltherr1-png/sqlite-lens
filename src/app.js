@@ -1,6 +1,12 @@
 import { dbEngine } from './db.js';
 import { ErdViewer } from './erd.js';
 
+// The SQL Studio renders query results straight into the DOM (unlike the
+// paginated Data Grid), so cap how many rows are rendered at once. A
+// `SELECT *` on a large table used to build one huge HTML string and
+// freeze the tab; the full result set stays available for CSV/JSON export.
+const QUERY_RESULT_RENDER_LIMIT = 1000;
+
 class SQLiteLensStudio {
   constructor() {
     this.activeTable = null;
@@ -42,14 +48,28 @@ class SQLiteLensStudio {
       if (savedTabs) {
         const parsed = JSON.parse(savedTabs);
         if (Array.isArray(parsed) && parsed.length) {
-          this.sqlTabs = parsed;
-          this.activeSqlTabId = parsed[0].id;
-          this.nextSqlTabId = Math.max(...parsed.map(t => t.id)) + 1;
+          // Validate shape: a corrupt / tampered entry used to produce
+          // NaN tab ids (Math.max of non-numbers) and break the editor.
+          const valid = parsed
+            .filter(t => t && typeof t === 'object' && Number.isFinite(t.id) && typeof t.sql === 'string')
+            .map(t => ({
+              id: t.id,
+              title: typeof t.title === 'string' && t.title ? t.title : `Query ${t.id}`,
+              sql: t.sql
+            }));
+          if (valid.length) {
+            this.sqlTabs = valid;
+            this.activeSqlTabId = valid[0].id;
+            this.nextSqlTabId = Math.max(...valid.map(t => t.id)) + 1;
+          }
         }
       }
       const savedHist = localStorage.getItem('sqlitelens_query_history');
       if (savedHist) {
-        this.queryHistory = JSON.parse(savedHist) || [];
+        const parsedHist = JSON.parse(savedHist);
+        this.queryHistory = Array.isArray(parsedHist)
+          ? parsedHist.filter(h => h && typeof h === 'object' && typeof h.sql === 'string')
+          : [];
       }
     } catch (_) { /* ignore storage errors */ }
   }
@@ -499,13 +519,23 @@ class SQLiteLensStudio {
     this.profilerColSelect.addEventListener('change', () => this.runColumnProfiler());
 
     this.btnRunIntegrityCheck.addEventListener('click', () => {
-      const report = dbEngine.checkIntegrity();
-      this.showToast(`Integrity Check: ${report}`, report === 'ok' ? 'success' : 'error');
+      try {
+        const report = dbEngine.checkIntegrity();
+        this.showToast(`Integrity Check: ${report}`, report === 'ok' ? 'success' : 'error');
+      } catch (e) {
+        this.showToast(`Integrity Check failed: ${e.message}`, 'error');
+      }
     });
 
     this.btnRunVacuum.addEventListener('click', () => {
       try {
-        dbEngine.executeQuery('VACUUM;');
+        // executeQuery() returns { error } instead of throwing, so a
+        // failed VACUUM used to be reported as success.
+        const res = dbEngine.executeQuery('VACUUM;');
+        if (res.error) {
+          this.showToast(`VACUUM error: ${res.error}`, 'error');
+          return;
+        }
         this.refreshEntireWorkspace(this.activeTable);
         this.showToast('Database compacted with VACUUM', 'success');
       } catch (e) {
@@ -704,36 +734,68 @@ class SQLiteLensStudio {
   }
 
   parseCsvToObjects(csvText) {
-    const lines = csvText.split(/\r?\n/).filter(l => l.trim().length > 0);
-    if (lines.length < 2) throw new Error('CSV must contain a header row and at least one data row.');
+    // Full RFC 4180-style parser over the whole text. The old version
+    // split on newlines first, so a quoted field containing a line break
+    // (e.g. a multi-line address or comment) silently split one record
+    // into two broken ones. A leading BOM is stripped, and duplicate
+    // header names get a numeric suffix instead of collapsing columns.
+    const text = csvText.replace(/^\uFEFF/, '');
+    const rows = [];
+    let row = [];
+    let cur = '';
+    let inQuotes = false;
 
-    const splitCsvLine = line => {
-      const out = [];
-      let cur = '';
-      let inQuotes = false;
-      for (let i = 0; i < line.length; i++) {
-        const ch = line[i];
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (inQuotes) {
         if (ch === '"') {
-          if (inQuotes && line[i + 1] === '"') {
+          if (text[i + 1] === '"') {
             cur += '"';
             i++;
           } else {
-            inQuotes = !inQuotes;
+            inQuotes = false;
           }
-        } else if (ch === ',' && !inQuotes) {
-          out.push(cur);
-          cur = '';
         } else {
           cur += ch;
         }
+      } else if (ch === '"') {
+        inQuotes = true;
+      } else if (ch === ',') {
+        row.push(cur);
+        cur = '';
+      } else if (ch === '\n' || ch === '\r') {
+        if (ch === '\r' && text[i + 1] === '\n') i++;
+        row.push(cur);
+        cur = '';
+        rows.push(row);
+        row = [];
+      } else {
+        cur += ch;
       }
-      out.push(cur);
-      return out;
-    };
+    }
+    if (inQuotes) throw new Error('CSV has an unterminated quoted field.');
+    if (cur !== '' || row.length) {
+      row.push(cur);
+      rows.push(row);
+    }
 
-    const headers = splitCsvLine(lines[0]).map((h, idx) => h.trim() || `col_${idx + 1}`);
-    return lines.slice(1).map(line => {
-      const vals = splitCsvLine(line);
+    const nonEmpty = rows.filter(r => r.some(cell => cell.trim().length > 0));
+    if (nonEmpty.length < 2) throw new Error('CSV must contain a header row and at least one data row.');
+
+    const seenHeaders = new Map();
+    const headers = nonEmpty[0].map((h, idx) => {
+      let name = h.trim() || `col_${idx + 1}`;
+      if (seenHeaders.has(name)) {
+        const n = seenHeaders.get(name) + 1;
+        seenHeaders.set(name, n);
+        name = `${name}_${n}`;
+      } else {
+        seenHeaders.set(name, 1);
+      }
+      return name;
+    });
+
+    return nonEmpty.slice(1).map(vals => {
       const obj = {};
       headers.forEach((h, i) => {
         obj[h] = vals[i] !== undefined ? vals[i].trim() : null;
@@ -877,13 +939,29 @@ class SQLiteLensStudio {
   renderGridData() {
     if (!this.activeTable) return;
 
-    const res = dbEngine.getTableData(this.activeTable, {
-      page: this.currentPage,
-      pageSize: this.pageSize,
-      filter: this.filterText,
-      sortCol: this.sortCol,
-      sortDir: this.sortDir
-    });
+    let res;
+    try {
+      res = dbEngine.getTableData(this.activeTable, {
+        page: this.currentPage,
+        pageSize: this.pageSize,
+        filter: this.filterText,
+        sortCol: this.sortCol,
+        sortDir: this.sortDir
+      });
+    } catch (err) {
+      // A table that cannot be read (e.g. a virtual table without ROWID)
+      // used to leave the grid in a broken state with no feedback.
+      this.mainTableHead.innerHTML = '';
+      this.mainTableBody.innerHTML = `
+        <tr>
+          <td style="text-align: center; padding: 42px; color: var(--text-muted);">
+            Could not load table "${this.escapeHtml(this.activeTable)}": ${this.escapeHtml(err.message)}
+          </td>
+        </tr>
+      `;
+      this.gridRowCountBadge.textContent = '0 rows';
+      return;
+    }
 
     this.currentGridData = res;
     this.currentPage = res.page;
@@ -899,7 +977,7 @@ class SQLiteLensStudio {
     res.columnMeta.forEach(col => {
       let badge = '';
       if (col.isPk) badge = '<span style="color: var(--accent-amber); margin-right: 4px;" title="Primary Key">🔑</span>';
-      else if (col.isFk) badge = `<span style="color: var(--accent-cyan); margin-right: 4px;" title="Foreign Key → ${col.fkTargetTable}.${col.fkTargetCol}">🔗</span>`;
+      else if (col.isFk) badge = `<span style="color: var(--accent-cyan); margin-right: 4px;" title="Foreign Key → ${this.escapeHtml(col.fkTargetTable)}.${this.escapeHtml(col.fkTargetCol)}">🔗</span>`;
 
       let sortArrow = '';
       if (this.sortCol === col.name) {
@@ -1404,12 +1482,12 @@ class SQLiteLensStudio {
   formatActiveSql() {
     const raw = this.sqlEditorInput.value.trim();
     if (!raw) return;
-    const keywords = ['SELECT', 'FROM', 'WHERE', 'LEFT JOIN', 'INNER JOIN', 'RIGHT JOIN', 'JOIN', 'GROUP BY', 'ORDER BY', 'HAVING', 'LIMIT', 'OFFSET', 'UNION', 'VALUES', 'SET'];
-    let formatted = raw.replace(/\s+/g, ' ');
-    keywords.forEach(kw => {
-      const reg = new RegExp(`\\b${kw}\\b`, 'gi');
-      formatted = formatted.replace(reg, `\n${kw}`);
-    });
+    // Single-pass replacement, longest keywords first: the old per-keyword
+    // loop re-matched `JOIN` inside the `\nLEFT JOIN` it had just inserted
+    // and broke the formatting (`LEFT\nJOIN`).
+    const keywords = ['LEFT JOIN', 'INNER JOIN', 'RIGHT JOIN', 'GROUP BY', 'ORDER BY', 'SELECT', 'FROM', 'WHERE', 'JOIN', 'HAVING', 'LIMIT', 'OFFSET', 'UNION', 'VALUES', 'SET'];
+    const keywordPattern = new RegExp(`\\b(${keywords.join('|')})\\b`, 'gi');
+    let formatted = raw.replace(/\s+/g, ' ').replace(keywordPattern, '\n$1');
     formatted = formatted.replace(/^\n+/, '').replace(/;\s*/g, ';\n\n').trim();
     this.sqlEditorInput.value = formatted;
     this.updateLineNumbers();
@@ -1437,6 +1515,9 @@ class SQLiteLensStudio {
         status: res.error ? 'error' : 'ok',
         rows: res.error ? 0 : res.rowCount
       });
+      // Persisted history was already capped at 40, the in-memory list
+      // was not and grew without bound during a session.
+      this.queryHistory = this.queryHistory.slice(0, 40);
       this.savePersistedSqlState();
       if (this.queryHistoryPanel.style.display !== 'none') {
         this.renderQueryHistory();
@@ -1530,7 +1611,8 @@ class SQLiteLensStudio {
     this.queryOutputHead.innerHTML = thead;
 
     let tbody = '';
-    rs.rows.forEach((row, i) => {
+    const renderedRows = rs.rows.slice(0, QUERY_RESULT_RENDER_LIMIT);
+    renderedRows.forEach((row, i) => {
       tbody += `<tr><td class="row-num-cell">${i + 1}</td>`;
       row.forEach(cell => {
         const formatted = cell === null ? '<span class="badge-null">NULL</span>' : this.escapeHtml(String(cell));
@@ -1538,6 +1620,9 @@ class SQLiteLensStudio {
       });
       tbody += '</tr>';
     });
+    if (rs.rows.length > QUERY_RESULT_RENDER_LIMIT) {
+      tbody += `<tr><td colspan="${rs.columns.length + 1}" style="text-align: center; padding: 16px; color: var(--text-muted);">Showing first ${QUERY_RESULT_RENDER_LIMIT.toLocaleString()} of ${rs.rows.length.toLocaleString()} rows — refine the query or export CSV / JSON for the full result.</td></tr>`;
+    }
     this.queryOutputBody.innerHTML = tbody;
   }
 
