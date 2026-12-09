@@ -611,11 +611,15 @@ class DatabaseEngine {
 
   checkIntegrity() {
     if (!this.db) return 'No database loaded';
-    const res = this.db.exec('PRAGMA integrity_check');
-    if (res.length && res[0].values.length) {
-      return res[0].values.map(v => v[0]).join('\n');
+    try {
+      const res = this.db.exec('PRAGMA integrity_check');
+      if (res.length && res[0].values.length) {
+        return res[0].values.map(v => v[0]).join('\n');
+      }
+      return 'ok';
+    } catch (err) {
+      return `Error: ${err.message}`;
     }
-    return 'ok';
   }
 
   /**
@@ -740,8 +744,8 @@ class DatabaseEngine {
   formatBytes(bytes) {
     if (!bytes || bytes === 0) return '0 B';
     const k = 1024;
-    const sizes = ['B', 'KB', 'MB', 'GB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
+    const sizes = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+    const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1);
     return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
   }
 }

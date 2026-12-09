@@ -3,6 +3,21 @@
  * Infinite Canvas with Topological Auto-Layout, Pan/Zoom, Relation Highlighting & SVG Export
  */
 
+// Table / column names come from the loaded database file, i.e. from
+// untrusted user data. They must never be interpolated into HTML or SVG
+// unescaped: a crafted table name such as `<img src=x onerror=...>`
+// would otherwise execute when the ERD is rendered or exported.
+const escapeHtml = (value) => String(value ?? '')
+  .replace(/&/g, '&amp;')
+  .replace(/</g, '&lt;')
+  .replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;')
+  .replace(/'/g, '&#039;');
+
+// Same escaping rules apply to text content inside the exported SVG
+// (XML text must not contain raw `<`, `>` or `&`).
+const escapeXml = escapeHtml;
+
 export class ErdViewer {
   constructor(canvasContainerId, svgLayerId, nodesLayerId, onTableSelect = null) {
     this.container = document.getElementById(canvasContainerId);
@@ -121,6 +136,7 @@ export class ErdViewer {
   }
 
   applyTransform() {
+    if (!this.nodesLayer || !this.svg) return;
     const transformStr = `translate(${this.panX}px, ${this.panY}px) scale(${this.zoom})`;
     this.nodesLayer.style.transform = transformStr;
     this.nodesLayer.style.transformOrigin = '0 0';
@@ -180,6 +196,7 @@ export class ErdViewer {
   }
 
   render(tables) {
+    if (!this.nodesLayer || !this.svg) return;
     this.tables = tables || [];
     this.nodes.clear();
     this.nodesLayer.innerHTML = '';
@@ -214,7 +231,7 @@ export class ErdViewer {
           badges += '<span class="erd-key-badge pk" title="Primary Key">PK</span>';
         }
         if (col.isFk) {
-          badges += `<span class="erd-key-badge fk" title="Foreign Key → ${col.fkTargetTable}.${col.fkTargetCol}">FK</span>`;
+          badges += `<span class="erd-key-badge fk" title="Foreign Key → ${escapeHtml(col.fkTargetTable)}.${escapeHtml(col.fkTargetCol)}">FK</span>`;
           this.relationships.push({
             fromTable: table.name,
             fromCol: col.name,
@@ -227,13 +244,13 @@ export class ErdViewer {
         const nnBadge = col.notNull && !col.isPk ? '<span class="erd-nn-dot" title="NOT NULL">•</span>' : '';
 
         columnsHtml += `
-          <div class="erd-col-row ${col.isPk ? 'is-pk' : ''} ${col.isFk ? 'is-fk' : ''}" data-col="${col.name}" data-idx="${colIdx}">
+          <div class="erd-col-row ${col.isPk ? 'is-pk' : ''} ${col.isFk ? 'is-fk' : ''}" data-col="${escapeHtml(col.name)}" data-idx="${colIdx}">
             <div class="erd-col-name">
               ${badges}
-              <span class="erd-col-text">${col.name}</span>
+              <span class="erd-col-text">${escapeHtml(col.name)}</span>
               ${nnBadge}
             </div>
-            <span class="erd-col-type">${col.type}</span>
+            <span class="erd-col-type">${escapeHtml(col.type)}</span>
           </div>
         `;
       });
@@ -248,7 +265,7 @@ export class ErdViewer {
                 <line x1="9" y1="21" x2="9" y2="9"></line>
               </svg>
             </span>
-            <span class="erd-table-title">${table.name}</span>
+            <span class="erd-table-title">${escapeHtml(table.name)}</span>
           </div>
           <span class="erd-row-pill">${table.rowCount.toLocaleString()}</span>
         </div>
@@ -450,14 +467,14 @@ export class ErdViewer {
       svgOut += `  <g transform="translate(${n.x}, ${n.y})">\n`;
       svgOut += `    <rect width="${n.width}" height="${n.height}" rx="10" fill="#111827" stroke="#334155" stroke-width="1.5"/>\n`;
       svgOut += `    <rect width="${n.width}" height="${this.HEADER_HEIGHT}" rx="10" fill="#1e293b"/>\n`;
-      svgOut += `    <text x="14" y="24" font-family="Inter, sans-serif" font-size="13" font-weight="700" fill="#f8fafc">${n.table.name}</text>\n`;
+      svgOut += `    <text x="14" y="24" font-family="Inter, sans-serif" font-size="13" font-weight="700" fill="#f8fafc">${escapeXml(n.table.name)}</text>\n`;
       svgOut += `    <text x="${n.width - 14}" y="24" text-anchor="end" font-family="monospace" font-size="11" fill="#94a3b8">${n.table.rowCount}</text>\n`;
 
       n.table.columns.forEach((col, i) => {
         const cy = this.HEADER_HEIGHT + 20 + i * this.ROW_HEIGHT;
         const prefix = col.isPk ? '🔑 ' : col.isFk ? '🔗 ' : '';
-        svgOut += `    <text x="14" y="${cy}" font-family="monospace" font-size="11.5" fill="${col.isPk ? '#fbbf24' : col.isFk ? '#38bdf8' : '#e2e8f0'}">${prefix}${col.name}</text>\n`;
-        svgOut += `    <text x="${n.width - 14}" y="${cy}" text-anchor="end" font-family="monospace" font-size="10.5" fill="#64748b">${col.type}</text>\n`;
+        svgOut += `    <text x="14" y="${cy}" font-family="monospace" font-size="11.5" fill="${col.isPk ? '#fbbf24' : col.isFk ? '#38bdf8' : '#e2e8f0'}">${escapeXml(prefix)}${escapeXml(col.name)}</text>\n`;
+        svgOut += `    <text x="${n.width - 14}" y="${cy}" text-anchor="end" font-family="monospace" font-size="10.5" fill="#64748b">${escapeXml(col.type)}</text>\n`;
       });
 
       svgOut += `  </g>\n`;
